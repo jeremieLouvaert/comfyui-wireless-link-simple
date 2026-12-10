@@ -49,15 +49,15 @@ Works with every ComfyUI data type: IMAGE, MODEL, LATENT, VAE, CLIP, CONDITIONIN
 
 ```
 [Load Checkpoint]
-   MODEL -> [Send: "model"] -> [Preview]
-   CLIP  -> [Send: "clip"]  -> [Preview]
-   VAE   -> [Send: "vae"]   -> [Preview]
+   MODEL -> [Send: "model"] -> [KSampler]
+   CLIP  -> [Send: "clip"]  -> [CLIP Text Encode]
+   VAE   -> [Send: "vae"]   -> [VAE Decode]
 
 ... elsewhere ...
 
-[Get: "model"] -> [KSampler]
-[Get: "clip"]  -> [CLIP Text Encode]
-[Get: "vae"]   -> [VAE Decode]
+[Get: "model"] -> [KSampler (2nd pass)]
+[Get: "clip"]  -> [CLIP Text Encode (2nd pass)]
+[Get: "vae"]   -> [VAE Decode (2nd pass)]
 ```
 
 ### One Send, many Gets

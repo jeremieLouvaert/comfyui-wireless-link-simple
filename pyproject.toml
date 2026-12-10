@@ -1,8 +1,9 @@
 [project]
 name = "comfyui-wireless-link-simple"
-description = "Simple wireless data transmission nodes for ComfyUI — send any data type without visible wires"
-version = "1.0.0"
+description = "Simple wireless data transmission nodes for ComfyUI: send any data type without visible wires"
+version = "1.1.0"
 license = { file = "LICENSE" }
+dependencies = []
 
 [project.urls]
 Repository = "https://github.com/jeremieLouvaert/comfyui-wireless-link-simple"

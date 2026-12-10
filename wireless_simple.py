@@ -1,28 +1,42 @@
 """
 ComfyUI Wireless Link (Simple)
-Wireless data transfer between nodes — any type, named channels.
+Wireless data transfer between nodes - any type, named channels.
 Inspired by Blackmagic Fusion's Wireless Link.
 """
 
-import time
+import gc
+import os
+from collections import OrderedDict
 
 # ---------------------------------------------------------------------------
-# Universal type — passes ComfyUI's type-checking for any connection
+# Universal type - passes ComfyUI's type-checking for any connection
 # ---------------------------------------------------------------------------
+
 
 class AnyType(str):
     def __ne__(self, __value: object) -> bool:
         return False
 
+
 any_type = AnyType("*")
 
 # ---------------------------------------------------------------------------
-# Global channel storage — shared between Send and Get nodes
+# Global channel storage - shared between Send and Get nodes
 # ---------------------------------------------------------------------------
 
-WIRELESS_STORAGE = {}
 
-# Execution generation tracker — detects new prompt executions
+def _parse_max_channels():
+    raw = os.environ.get("WIRELESS_MAX_CHANNELS", "32")
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 32
+
+
+MAX_CHANNELS = _parse_max_channels()
+WIRELESS_STORAGE = OrderedDict()
+
+# Execution generation tracker - detects new prompt executions
 # so Get nodes can distinguish stale data from fresh data.
 _EXEC_GENERATION = [0]
 _CHANNEL_GENERATION = {}
@@ -33,6 +47,28 @@ _CHANNEL_GENERATION = {}
 _LATEST_CHANNEL = {"channel": None, "generation": -1, "type": None}
 
 AUTO_TOKEN = "<auto>"
+
+
+def _store_channel(channel, value):
+    """Store a value under `channel` with LRU eviction bounded by MAX_CHANNELS."""
+    if channel in WIRELESS_STORAGE:
+        WIRELESS_STORAGE.move_to_end(channel)
+    WIRELESS_STORAGE[channel] = value
+
+    evicted = False
+    while len(WIRELESS_STORAGE) > MAX_CHANNELS:
+        oldest_channel, _ = WIRELESS_STORAGE.popitem(last=False)
+        _CHANNEL_GENERATION.pop(oldest_channel, None)
+        evicted = True
+
+    if evicted:
+        gc.collect()
+
+
+def _reset_latest_channel():
+    _LATEST_CHANNEL["channel"] = None
+    _LATEST_CHANNEL["generation"] = -1
+    _LATEST_CHANNEL["type"] = None
 
 
 def _mark_fresh(channel, value=None):
@@ -51,7 +87,7 @@ def _is_fresh(channel):
 def _resolve_auto_channel():
     """Return the most recently written channel name, or None if no Send has
     ever fired this session. Generation tracking is checked separately for the
-    stale-data warning, but it doesn't gate resolution — relying on the
+    stale-data warning, but it doesn't gate resolution - relying on the
     `execution_start` event has proven brittle across ComfyUI frontend
     versions, and topological ordering is the user's responsibility regardless
     (Send must fire before Get in execution order; chain through Send's
@@ -72,29 +108,30 @@ try:
     from server import PromptServer
     from aiohttp import web
 
-    _original_post_prompt = None
-
     @PromptServer.instance.routes.post("/wireless/clear")
     async def _clear_wireless(request):
         """Manual clear endpoint for debugging."""
         WIRELESS_STORAGE.clear()
         _CHANNEL_GENERATION.clear()
+        _reset_latest_channel()
         return web.json_response({"status": "cleared"})
 
-    # Increment generation counter when a new prompt is queued
-    # This lets Get nodes detect if their data is from the current run
-    if hasattr(PromptServer, 'instance') and PromptServer.instance:
-        original_send_sync = PromptServer.instance.send_sync
+    # Increment generation counter when a new prompt is queued.
+    # This lets Get nodes detect if their data is from the current run.
+    if hasattr(PromptServer, "instance") and PromptServer.instance:
+        if not getattr(PromptServer.instance.send_sync, "_wireless_patched", False):
+            original_send_sync = PromptServer.instance.send_sync
 
-        def _patched_send_sync(event, data, sid=None):
-            if event == "execution_start":
-                _EXEC_GENERATION[0] += 1
-            return original_send_sync(event, data, sid)
+            def _patched_send_sync(event, data, sid=None):
+                if event == "execution_start":
+                    _EXEC_GENERATION[0] += 1
+                return original_send_sync(event, data, sid)
 
-        PromptServer.instance.send_sync = _patched_send_sync
+            _patched_send_sync._wireless_patched = True
+            PromptServer.instance.send_sync = _patched_send_sync
 
 except (ImportError, AttributeError):
-    # Running outside ComfyUI — skip hooks
+    # Running outside ComfyUI - skip hooks
     pass
 
 
@@ -133,18 +170,18 @@ class WirelessSend:
         # execution cache skips Send when inputs are unchanged, leaving the
         # `_LATEST_CHANNEL` tracker stale and breaking `<auto>` on Get.
         # The work Send does is trivial (dict write), so re-firing is cheap.
-        return time.time()
+        return float("NaN")
 
     def send(self, value, channel):
-        # Reject the special token on Send — it's a Get-side resolution token only.
+        # Reject the special token on Send - it's a Get-side resolution token only.
         if channel == AUTO_TOKEN:
             raise ValueError(
                 f"[Wireless Send] '{AUTO_TOKEN}' is reserved for Wireless Get's "
                 f"auto-resolution. Send needs a real channel name (you can wire "
-                f"the channel widget from any STRING source — e.g. Hash Vault "
-                f"Label Builder — to automate it)."
+                f"the channel widget from any STRING source, e.g. Hash Vault "
+                f"Label Builder, to automate it)."
             )
-        WIRELESS_STORAGE[channel] = value
+        _store_channel(channel, value)
         _mark_fresh(channel, value)
 
         type_name = type(value).__name__
@@ -195,7 +232,7 @@ class WirelessGet:
     @classmethod
     def IS_CHANGED(cls, channel):
         # Always re-execute to get the latest value
-        return time.time()
+        return float("NaN")
 
     def get(self, channel):
         if channel == AUTO_TOKEN:
@@ -216,11 +253,8 @@ class WirelessGet:
                     f"Send's passthrough output.)"
                 )
 
-        value = WIRELESS_STORAGE.get(channel)
-
-        if value is None:
+        if channel not in WIRELESS_STORAGE:
             available = list(WIRELESS_STORAGE.keys())
-            hint = ""
             if available:
                 hint = f" Available channels: {available}"
             else:
@@ -231,6 +265,9 @@ class WirelessGet:
                 f"Make sure a Wireless Send node with channel '{channel}' exists "
                 f"and has its passthrough output connected."
             )
+
+        value = WIRELESS_STORAGE[channel]
+        WIRELESS_STORAGE.move_to_end(channel)
 
         if not _is_fresh(channel):
             print(
